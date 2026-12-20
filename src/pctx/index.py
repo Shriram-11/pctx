@@ -7,6 +7,7 @@ section hierarchies, and full-text search index (FTS5).
 from __future__ import annotations
 
 import hashlib
+
 import math
 import re
 import sqlite3
@@ -17,6 +18,8 @@ from typing import Optional
 
 from pctx.models import Document, Section
 from pctx.parser import parse_text
+
+PARSER_VERSION = "2"  # Bump when section addresses or parsing semantics change.
 
 
 class IndexNotFoundError(Exception):
@@ -49,6 +52,7 @@ CREATE TABLE IF NOT EXISTS sections (
     end_line INTEGER NOT NULL,
     estimated_tokens INTEGER NOT NULL,
     content TEXT NOT NULL,
+    own_content TEXT NOT NULL DEFAULT '',
     FOREIGN KEY(doc_id) REFERENCES documents(id) ON DELETE CASCADE,
     FOREIGN KEY(parent_id) REFERENCES sections(id) ON DELETE CASCADE
 );
@@ -61,26 +65,26 @@ CREATE VIRTUAL TABLE IF NOT EXISTS sections_fts USING fts5(
 
 CREATE VIRTUAL TABLE IF NOT EXISTS sections_fts_vocab USING fts5vocab(sections_fts, row);
 
-CREATE TRIGGER IF NOT EXISTS sections_fts_ai AFTER INSERT ON sections BEGIN
-    INSERT INTO sections_fts(rowid, address, heading, content)
-    VALUES (new.id, new.address, coalesce(new.heading, ''), new.content);
-END;
 
-CREATE TRIGGER IF NOT EXISTS sections_fts_ad AFTER DELETE ON sections BEGIN
-    DELETE FROM sections_fts WHERE rowid = old.id;
-END;
-
-CREATE TRIGGER IF NOT EXISTS sections_fts_au AFTER UPDATE ON sections BEGIN
-    DELETE FROM sections_fts WHERE rowid = old.id;
-    INSERT INTO sections_fts(rowid, address, heading, content)
-    VALUES (new.id, new.address, coalesce(new.heading, ''), new.content);
-END;
 """
 
 
+FTS_TRIGGERS = (
+    """CREATE TRIGGER IF NOT EXISTS sections_fts_ai AFTER INSERT ON sections BEGIN
+    INSERT INTO sections_fts(rowid, address, heading, content)
+    VALUES (new.id, new.address, coalesce(new.heading, ''), new.own_content); END;""",
+    """CREATE TRIGGER IF NOT EXISTS sections_fts_ad AFTER DELETE ON sections BEGIN
+    DELETE FROM sections_fts WHERE rowid = old.id; END;""",
+    """CREATE TRIGGER IF NOT EXISTS sections_fts_au AFTER UPDATE ON sections BEGIN
+    DELETE FROM sections_fts WHERE rowid = old.id;
+    INSERT INTO sections_fts(rowid, address, heading, content)
+    VALUES (new.id, new.address, coalesce(new.heading, ''), new.own_content); END;""",
+ )
+
+
 def _sha256(text: str) -> str:
-    """Compute SHA-256 hex digest for given text."""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    """Hash text with the parser version to invalidate stale indexes."""
+    return hashlib.sha256(f"v{PARSER_VERSION}\n{text}".encode("utf-8")).hexdigest()
 
 
 def _extract_summary(sections: list[Section], raw_content: str, doc_path: str) -> str:
@@ -151,35 +155,6 @@ def _tokenize_terms(text: str) -> Counter[str]:
     return Counter(re.findall(r"[a-z0-9_]{2,}", text.lower()))
 
 
-def _dedup_search_rows(rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
-    """Suppress parent sections when a matching descendant has an equal or better score,
-    or when an L0 document root spans the exact same lines as a matching child section.
-    """
-    kept: list[sqlite3.Row] = []
-    for i, row in enumerate(rows):
-        suppressed = False
-        for j, other in enumerate(rows):
-            if i == j:
-                continue
-            if (
-                other["doc_id"] == row["doc_id"]
-                and other["level"] > row["level"]
-                and row["start_line"] <= other["start_line"]
-                and other["end_line"] <= row["end_line"]
-            ):
-                same_span_root = (
-                    row["level"] == 0
-                    and row["start_line"] == other["start_line"]
-                    and row["end_line"] == other["end_line"]
-                )
-                if same_span_root or other["score"] <= row["score"]:
-                    suppressed = True
-                    break
-        if not suppressed:
-            kept.append(row)
-    return kept
-
-
 class Index:
     """Manages SQLite index database at .pctx/index.sqlite."""
 
@@ -201,7 +176,46 @@ class Index:
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA foreign_keys = ON;")
             self._conn.executescript(SCHEMA)
+            self._migrate_own_content(self._conn)
+            for statement in FTS_TRIGGERS:
+                self._conn.execute(statement)
         return self._conn
+
+    @staticmethod
+    def _migrate_own_content(conn: sqlite3.Connection) -> None:
+        """Upgrade old indexes atomically without requiring source files."""
+        if "own_content" in {row[1] for row in conn.execute("PRAGMA table_info(sections)")}:
+            return
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(sections)")}
+            if "own_content" in columns:
+                return
+            for name in ("sections_fts_ai", "sections_fts_ad", "sections_fts_au"):
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            conn.execute("ALTER TABLE sections ADD COLUMN own_content TEXT NOT NULL DEFAULT ''")
+            rows = conn.execute(
+                "SELECT id, parent_id, start_line, content FROM sections ORDER BY start_line"
+            ).fetchall()
+            first_child = {}
+            for row in rows:
+                if row["parent_id"] is not None:
+                    first_child.setdefault(row["parent_id"], row["start_line"])
+            for row in rows:
+                end = first_child.get(row["id"])
+                lines = row["content"].splitlines(keepends=True)
+                own = (
+                    "".join(lines[:max(0, end - row["start_line"])])
+                    if end is not None else row["content"]
+                )
+                conn.execute("UPDATE sections SET own_content = ? WHERE id = ?", (own, row["id"]))
+            conn.execute("DELETE FROM sections_fts")
+            conn.execute(
+                """INSERT INTO sections_fts(rowid, address, heading, content)
+                   SELECT id, address, coalesce(heading, ''), own_content FROM sections"""
+            )
+            for statement in FTS_TRIGGERS:
+                conn.execute(statement)
 
     def close(self) -> None:
         if self._conn is not None:
@@ -298,7 +312,18 @@ class Index:
             doc_id = cur.lastrowid
 
             address_to_id: dict[str, int] = {}
+            first_children: dict[str, Section] = {}
+            ancestors: list[Section] = []
+            for item in sections:
+                while ancestors and ancestors[-1].level >= item.level:
+                    ancestors.pop()
+                if ancestors:
+                    first_children.setdefault(ancestors[-1].address, item)
+                ancestors.append(item)
             for sec in sections:
+                first_child = first_children.get(sec.address)
+                own_content = ("".join(sec.content.splitlines(keepends=True)[:max(0, first_child.start_line - sec.start_line)])
+                               if first_child else sec.content)
                 parent_id: Optional[int] = None
                 if sec.level > 0:
                     if "#" in sec.address:
@@ -313,8 +338,8 @@ class Index:
                 cur_sec = conn.execute(
                     """INSERT INTO sections
                        (doc_id, parent_id, address, heading, slug, level,
-                        start_line, end_line, estimated_tokens, content)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        start_line, end_line, estimated_tokens, content, own_content)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         doc_id,
                         parent_id,
@@ -326,6 +351,7 @@ class Index:
                         sec.end_line,
                         sec.estimated_tokens,
                         sec.content,
+                        own_content,
                     ),
                 )
                 sec_id = cur_sec.lastrowid
@@ -448,7 +474,8 @@ class Index:
                 where_clauses.append("(d.path = ? OR d.path LIKE ? ESCAPE '\\')")
                 params.extend([scope, f"{escaped}/%"])
 
-        fetch_limit = max((offset + limit) * 3, 100) if dedup else max(offset + limit, 100)
+        # dedup remains accepted for API compatibility: own-body matches are independent.
+        fetch_limit = max(offset + limit, 100)
         params.append(fetch_limit)
         where_sql = " AND ".join(where_clauses)
 
@@ -467,9 +494,6 @@ class Index:
             ).fetchall()
         except sqlite3.OperationalError:
             return [], 0
-
-        if dedup:
-            rows = _dedup_search_rows(rows)
 
         total_hits = min(len(rows), 100)
         return rows[offset : offset + limit], total_hits
@@ -493,8 +517,8 @@ class Index:
 
         raw_terms = []
         for term in query.strip().split():
-            clean_term = "".join(c for c in term if c.isalnum() or c in ("-", "_"))
-            if clean_term:
+            clean_term = "".join(c for c in term if c.isalnum() or c in (".", "-", "_"))
+            if any(c.isalnum() for c in clean_term):
                 raw_terms.append(clean_term)
 
         if not raw_terms:

@@ -466,3 +466,37 @@ class TestLargeSectionTokens:
             assert sec.estimated_tokens == expected, (
                 f"{sec.address}: expected {expected} tokens, got {sec.estimated_tokens}"
             )
+
+
+def test_explicit_heading_ids_and_collisions_preserve_source():
+    source = '# Title {#custom .class}\n\n## Child {#same}\n\n## Other {#same}\n\n## Third {#same-2}\n\n## Child {#same}\n'
+    sections = parse_text(source, 'doc.md')
+    assert [s.address for s in sections[1:]] == [
+        'doc.md#custom', 'doc.md#custom/same', 'doc.md#custom/same-2',
+        'doc.md#custom/same-2-2', 'doc.md#custom/same-3',
+    ]
+    assert sections[1].heading == 'Title'
+    assert sections[1].content == source
+    assert sections[2].heading == 'Child'
+
+
+def test_setext_explicit_heading_id():
+    sections = parse_text('Heading { .class #custom_id }\n====\n', 'doc.md')
+    assert sections[1].address == 'doc.md#custom_id'
+    assert sections[1].heading == 'Heading'
+    assert '{ .class #custom_id }' in sections[1].content
+
+
+def test_heading_attribute_hash_is_not_an_id_without_a_complete_token():
+    source = '# Color {color="maybe #fff"}\n\n# Invalid { #foo.bar }\n'
+    sections = parse_text(source, 'doc.md')
+    assert sections[1].heading == 'Color {color="maybe #fff"}'
+    assert sections[1].slug != 'fff'
+    assert sections[2].heading == 'Invalid { #foo.bar }'
+    assert sections[2].slug != 'foo'
+
+
+def test_explicit_id_after_quoted_attribute():
+    sections = parse_text('# Heading {title="a #fake" #real}\n', 'doc.md')
+    assert sections[1].heading == 'Heading'
+    assert sections[1].address == 'doc.md#real'

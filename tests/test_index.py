@@ -71,6 +71,22 @@ def test_incremental_skip_unchanged(temp_docs_dir):
     assert stats2["deleted"] == 0
 
 
+def test_parser_version_change_reindexes_unchanged_file(tmp_path, monkeypatch):
+    import pctx.index as index_module
+
+    target = tmp_path / "versioned.md"
+    source = "# Heading {#custom}\n\nContent.\n"
+    target.write_text(source, encoding="utf-8")
+    with Index.for_root(tmp_path) as idx:
+        assert idx.index_file(target, tmp_path) == "added"
+        assert idx.index_file(target, tmp_path) == "unchanged"
+        monkeypatch.setattr(index_module, "PARSER_VERSION", "future-version")
+        assert idx.index_file(target, tmp_path) == "updated"
+        assert idx.get_section("versioned.md#custom") is not None
+        assert idx.index_file(target, tmp_path) == "unchanged"
+    assert target.read_text(encoding="utf-8") == source
+
+
 def test_modified_file_updates(temp_docs_dir):
     idx = Index.for_root(temp_docs_dir)
     idx.index_directory(temp_docs_dir)

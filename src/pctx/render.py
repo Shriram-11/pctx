@@ -162,141 +162,82 @@ def render_outline_json(
 # SHOW rendering
 # ---------------------------------------------------------------------------
 
-def render_show_text(
-    section: Section,
-    all_sections: list[Section],
-    depth: Optional[int] = None,
-    max_tokens: Optional[int] = None,
-) -> str:
+def _show_content(section: Section, all_sections: list[Section], depth: Optional[int], max_tokens: Optional[int]):
+    """Select visible lines in source order and retain the first omitted branches."""
+    children = sorted((s for s in all_sections if s.level > section.level
+                       and s.start_line >= section.start_line and s.end_line <= section.end_line),
+                      key=lambda s: (s.start_line, s.level))
+    lines = section.content.splitlines(keepends=True)
+    stubs: list[Section] = []
+    hidden_until = -1
+    if depth is not None:
+        for child in children:
+            relative = child.level - section.level if section.level else child.level
+            if relative > depth and child.start_line > hidden_until:
+                stubs.append(child)
+                hidden_until = child.end_line
+    visible = []
+    line_numbers = []
+    for i, line in enumerate(lines):
+        number = section.start_line + i
+        if not any(stub.start_line <= number <= stub.end_line for stub in stubs):
+            visible.append(line)
+            line_numbers.append(number)
+    content = "".join(visible)
+    truncated = False
+    continuation = None
+    if max_tokens is not None:
+        content, truncated = truncate_content(content, max_tokens)
+        if truncated:
+            consumed = len(content)
+            pos = 0
+            omitted_line = section.start_line
+            for line, number in zip(visible, line_numbers):
+                remaining = line[max(0, consumed - pos):]
+                if pos + len(line) > consumed and remaining.strip():
+                    omitted_line = number
+                    break
+                pos += len(line)
+            containing = [c for c in children if c.start_line <= omitted_line <= c.end_line]
+            continuation = max(containing, key=lambda c: c.level).address if containing else section.address
+            # Add first omitted branches, retaining depth stubs and avoiding nested duplicates.
+            for child in children:
+                if child.start_line < omitted_line:
+                    continue
+                if any(stub.start_line <= child.start_line <= stub.end_line for stub in stubs):
+                    continue
+                stubs.append(child)
+            stubs.sort(key=lambda child: child.start_line)
+    return content, stubs, truncated, continuation
+
+
+def render_show_text(section: Section, all_sections: list[Section], depth: Optional[int] = None,
+                     max_tokens: Optional[int] = None) -> str:
     """Render section content in text mode with depth stubs and truncation."""
-    # Find child sections belonging to this section
-    # A section is a descendant if its level > section.level and its line span is within section
-    children = [
-        s
-        for s in all_sections
-        if s.level > section.level and s.start_line >= section.start_line and s.end_line <= section.end_line
-    ]
-
-    stubs: list[Section] = []
-    content_to_render = section.content
-
-    if depth is not None:
-        # Cut content at the start of any child section whose relative depth > depth
-        # Relative depth of child = child.level - section.level (or level directly if section.level == 0)
-        base_level = section.level
-        cutoff_line: Optional[int] = None
-
-        for child in children:
-            rel_depth = child.level - base_level if base_level > 0 else child.level
-            if rel_depth > depth:
-                if cutoff_line is None or child.start_line < cutoff_line:
-                    cutoff_line = child.start_line
-
-        if cutoff_line is not None:
-            # Lines in section.content are relative to section.start_line
-            # Slice section.content to only include lines before cutoff_line
-            rel_cut = cutoff_line - section.start_line
-            content_lines = section.content.splitlines(keepends=True)
-            content_to_render = "".join(content_lines[:rel_cut]).rstrip()
-
-            # Children that were stubbed out (immediate children at depth+1)
-            target_rel_depth = depth + 1
-            stubs = [
-                c for c in children
-                if (c.level - base_level if base_level > 0 else c.level) == target_rel_depth
-            ]
-
-    # Truncate content if max_tokens is provided
-    continuation_address: Optional[str] = None
-    was_truncated = False
-
-    if max_tokens is not None:
-        content_to_render, was_truncated = truncate_content(content_to_render, max_tokens)
-        if was_truncated:
-            # If stubs exist, continuation points to first stub; otherwise to the section itself
-            continuation_address = stubs[0].address if stubs else section.address
-
-    output_parts = [content_to_render.rstrip()]
-
-    if was_truncated:
-        output_parts.append("\n\n[TRUNCATED]")
-        if continuation_address:
-            output_parts.append(f"\nContinue from: {continuation_address}")
-
+    content, stubs, truncated, continuation = _show_content(section, all_sections, depth, max_tokens)
+    parts = [content.rstrip()]
+    if truncated:
+        parts.append("\n\n[TRUNCATED]")
+        if continuation:
+            parts.append(f"\nContinue from: {continuation}")
     if stubs:
-        output_parts.append("\n\nSub-sections:")
+        parts.append("\n\nSub-sections:")
         for stub in stubs:
-            output_parts.append(
-                f"\n  → {stub.address}  {stub.heading or ''}  (~{stub.estimated_tokens} tokens)"
-            )
-
-    return "".join(output_parts)
+            parts.append(f"\n  → {stub.address}  {stub.heading or ''}  (~{stub.estimated_tokens} tokens)")
+    return "".join(parts)
 
 
-def render_show_json(
-    section: Section,
-    all_sections: list[Section],
-    depth: Optional[int] = None,
-    max_tokens: Optional[int] = None,
-) -> str:
+def render_show_json(section: Section, all_sections: list[Section], depth: Optional[int] = None,
+                     max_tokens: Optional[int] = None) -> str:
     """Render section content as JSON with stubs and truncation metadata."""
-    children = [
-        s
-        for s in all_sections
-        if s.level > section.level and s.start_line >= section.start_line and s.end_line <= section.end_line
-    ]
-
-    stubs: list[Section] = []
-    content_to_render = section.content
-
-    if depth is not None:
-        base_level = section.level
-        cutoff_line: Optional[int] = None
-
-        for child in children:
-            rel_depth = child.level - base_level if base_level > 0 else child.level
-            if rel_depth > depth:
-                if cutoff_line is None or child.start_line < cutoff_line:
-                    cutoff_line = child.start_line
-
-        if cutoff_line is not None:
-            rel_cut = cutoff_line - section.start_line
-            content_lines = section.content.splitlines(keepends=True)
-            content_to_render = "".join(content_lines[:rel_cut]).rstrip()
-
-            target_rel_depth = depth + 1
-            stubs = [
-                c for c in children
-                if (c.level - base_level if base_level > 0 else c.level) == target_rel_depth
-            ]
-
-    continuation_address: Optional[str] = None
-    was_truncated = False
-
-    if max_tokens is not None:
-        content_to_render, was_truncated = truncate_content(content_to_render, max_tokens)
-        if was_truncated:
-            continuation_address = stubs[0].address if stubs else section.address
-
-    data = {
-        "address": section.address,
-        "heading": section.heading,
-        "level": section.level,
-        "estimated_tokens": estimate_tokens(content_to_render),
-        "content": content_to_render,
-        "truncated": was_truncated,
-        "continuation_address": continuation_address,
-        "stubs": [
-            {
-                "address": s.address,
-                "heading": s.heading,
-                "level": s.level,
-                "estimated_tokens": s.estimated_tokens,
-            }
-            for s in stubs
-        ],
-    }
-    return json.dumps(data, indent=2)
+    content, stubs, truncated, continuation = _show_content(section, all_sections, depth, max_tokens)
+    return json.dumps({
+        "address": section.address, "heading": section.heading, "level": section.level,
+        "estimated_tokens": estimate_tokens(content), "content": content,
+        "truncated": truncated, "continuation_address": continuation,
+        "stubs": [{"address": stub.address, "heading": stub.heading, "level": stub.level,
+                   "estimated_tokens": stub.estimated_tokens} for stub in stubs],
+    }, indent=2)
 
 
 # ---------------------------------------------------------------------------

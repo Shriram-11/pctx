@@ -1,6 +1,7 @@
 """Integration tests for the pctx CLI."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -141,6 +142,18 @@ def test_show_depth_stubs(indexed_env):
     assert res.returncode == 0
     assert "Sub-sections:" in res.stdout
     assert "basic.md#introduction/getting-started" in res.stdout
+
+
+def test_show_depth_stubs_with_restricted_output_encoding(indexed_env):
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "ascii:strict"
+    res = subprocess.run(
+        [sys.executable, "-m", "pctx", "show", "basic.md#introduction", "--depth", "1"],
+        cwd=indexed_env, capture_output=True, text=True, encoding="ascii", env=env,
+    )
+    assert res.returncode == 0
+    assert "basic.md#introduction/getting-started" in res.stdout
+    assert r"\u2192" in res.stdout
 
 
 def test_show_max_tokens(indexed_env):

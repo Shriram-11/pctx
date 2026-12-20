@@ -51,8 +51,9 @@ pctx search "authentication middleware" --json
 
 Sections are identified by stable addresses of the form `<file>#<slug>/<child-slug>`:
 
-- Slugs are lowercase, punctuation-stripped, whitespace → hyphens
-- Duplicate headings get a numeric suffix: `#section`, `#section-2`, `#section-3`
+- Generated slugs are lowercase, punctuation-stripped, whitespace → hyphens
+- A trailing heading attribute such as `{#custom-id}` supplies the slug verbatim and is omitted from the displayed heading
+- Colliding sibling slugs get a numeric suffix: `#section`, `#section-2`, `#section-3`
 - The hierarchy is encoded with `/`: `architecture.md#design/components`
 - The root document address is the file path itself: `architecture.md`
 

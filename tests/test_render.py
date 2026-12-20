@@ -170,3 +170,31 @@ def test_show_json():
     assert "Welcome." in data["content"]
     assert not data["truncated"]
     assert data["stubs"] == []
+
+
+def test_show_preserves_full_subtree_and_budget_continuation():
+    from pctx.parser import parse_text
+
+    content = "# Parent\n\nAnswer here.\n\n## Child\n\n" + "long child content " * 30 + "\n"
+    sections = parse_text(content, "doc.md")
+    parent = next(s for s in sections if s.address == "doc.md#parent")
+    full = json.loads(render_show_json(parent, sections))
+    assert full["content"] == content
+    assert "long child content" in render_show_text(parent, sections)
+    limited = json.loads(render_show_json(parent, sections, max_tokens=5))
+    assert "Answer here." in limited["content"]
+    assert limited["truncated"]
+    assert limited["continuation_address"] == "doc.md#parent/child"
+    assert limited["stubs"][0]["address"] == "doc.md#parent/child"
+
+
+def test_show_depth_keeps_later_visible_siblings():
+    from pctx.parser import parse_text
+
+    content = "# Parent\nintro\n## First\nfirst\n### Hidden\nsecret\n## Second\nvisible\n"
+    sections = parse_text(content, "doc.md")
+    parent = next(s for s in sections if s.address == "doc.md#parent")
+    result = json.loads(render_show_json(parent, sections, depth=1))
+    assert "secret" not in result["content"]
+    assert "## Second\nvisible" in result["content"]
+    assert [s["address"] for s in result["stubs"]] == ["doc.md#parent/first/hidden"]

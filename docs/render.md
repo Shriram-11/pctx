@@ -49,8 +49,8 @@ Large sections often contain several nested subsections that would unnecessarily
 When `--depth N` is passed to `pctx show`:
 1. The engine calculates the relative depth of each descendant section:
    $$\text{rel\_depth} = \text{child.level} - \text{section.level}$$
-2. The content is sliced at the start line of the first section with $\text{rel\_depth} > \text{depth}$.
-3. Subsections at relative depth $\text{depth} + 1$ are rendered as **child stubs**:
+2. Each branch with $\text{rel\_depth} > \text{depth}$ is omitted, while later eligible siblings remain visible.
+3. The first omitted sections in each branch are rendered as **child stubs**, including headings that skip levels:
    ```
    Sub-sections:
      → doc.md#intro/setup     Setup            (~25 tokens)

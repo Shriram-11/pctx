@@ -92,13 +92,19 @@ def _strip_frontmatter(text: str) -> tuple[str, int]:
 # Internal heading record
 # ---------------------------------------------------------------------------
 
+_HEADING_ATTRS_RE = re.compile(r'\s*\{([^{}]*)\}\s*$')
+_ATTR_TOKEN_RE = re.compile(r'''(?:[^\s"']|"[^"]*"|'[^']*')+''')
+_HEADING_ID_RE = re.compile(r'#[a-zA-Z0-9_-]+')
+
+
 class _Heading:
     """Lightweight record produced during the first pass over tokens."""
 
-    __slots__ = ('level', 'text', 'line')   # line is 0-based
+    __slots__ = ('level', 'text', 'line', 'explicit_id')   # line is 0-based
 
-    def __init__(self, level: int, text: str, line: int) -> None:
+    def __init__(self, level: int, text: str, line: int, explicit_id: str | None = None) -> None:
         self.level = level
+        self.explicit_id = explicit_id
         self.text = text
         self.line = line   # 0-based index into *stripped* source lines
 
@@ -130,7 +136,15 @@ def _extract_headings(md_text: str) -> list[_Heading]:
             if i + 1 < len(tokens) and tokens[i + 1].type == 'inline':
                 heading_text = tokens[i + 1].content.strip()
 
-            headings.append(_Heading(level, heading_text, line))
+            match = _HEADING_ATTRS_RE.search(heading_text)
+            explicit_id = None
+            if match:
+                attrs = _ATTR_TOKEN_RE.findall(match.group(1))
+                id_token = next((token for token in attrs if _HEADING_ID_RE.fullmatch(token)), None)
+                if id_token:
+                    explicit_id = id_token[1:]
+                    heading_text = heading_text[:match.start()].strip()
+            headings.append(_Heading(level, heading_text, line, explicit_id))
         i += 1
 
     return headings
@@ -158,9 +172,13 @@ def _build_sections(
     # Helper: resolve duplicate slugs within a sibling group
     # ------------------------------------------------------------------
     def _resolve_slug(slug: str, seen: dict[str, int]) -> str:
-        count = seen.get(slug, 0) + 1
-        seen[slug] = count
-        return slug if count == 1 else f'{slug}-{count}'
+        candidate = slug
+        count = 2
+        while candidate in seen:
+            candidate = f'{slug}-{count}'
+            count += 1
+        seen[candidate] = 1
+        return candidate
 
     # ------------------------------------------------------------------
     # Pass 1 — assign content spans (start / end line, 0-based)
@@ -236,7 +254,7 @@ def _build_sections(
         # Slug deduplication within sibling group (same parent)
         if parent_idx not in sibling_seen:
             sibling_seen[parent_idx] = {}
-        raw_slug = slugify(h.text)
+        raw_slug = h.explicit_id or slugify(h.text)
         slug = _resolve_slug(raw_slug, sibling_seen[parent_idx])
 
         # Build hierarchical fragment

@@ -112,7 +112,8 @@ Sections are identified by stable hierarchical addresses of the form:
 - **L0 Root**: `architecture.md` (the whole document)
 - **H1 Section**: `architecture.md#overview`
 - **H2 Subsection**: `architecture.md#overview/goals`
-- **Duplicate Headings**: Sibling headings sharing the same text receive numeric suffixes:
+- **Explicit IDs**: A trailing heading attribute such as `{#custom-id}` supplies the address slug and is omitted from the displayed heading. Other attributes may appear in the same block.
+- **Duplicate Slugs**: Sibling headings with colliding slugs receive numeric suffixes:
   - `architecture.md#design/components`
   - `architecture.md#design/components-2`
 

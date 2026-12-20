@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS sections (
     start_line INTEGER NOT NULL,
     end_line INTEGER NOT NULL,
     estimated_tokens INTEGER NOT NULL,
-    content TEXT NOT NULL,
+    content TEXT NOT NULL,          -- Complete subtree for show
+    own_content TEXT NOT NULL DEFAULT '', -- Text before first child for search
     FOREIGN KEY(doc_id) REFERENCES documents(id) ON DELETE CASCADE,
     FOREIGN KEY(parent_id) REFERENCES sections(id) ON DELETE CASCADE
 );
@@ -51,9 +52,11 @@ CREATE TABLE IF NOT EXISTS sections (
 CREATE VIRTUAL TABLE IF NOT EXISTS sections_fts USING fts5(
     address UNINDEXED,              -- Address stored for lookup without indexing
     heading,                        -- Heading text (heavily weighted)
-    content                         -- Markdown body text
+    content                         -- Section own-body text
 );
 ```
+
+Existing databases are migrated transactionally using their stored section hierarchy; source files are not required. Search treats parent and child own-body matches independently. The `--no-dedup` flag and `dedup` API parameter remain available for compatibility.
 
 ### Automatic FTS Synchronization Triggers
 
@@ -62,7 +65,7 @@ Rather than maintaining FTS records manually in Python code, `index.py` defines 
 ```sql
 CREATE TRIGGER IF NOT EXISTS sections_fts_ai AFTER INSERT ON sections BEGIN
     INSERT INTO sections_fts(rowid, address, heading, content)
-    VALUES (new.id, new.address, coalesce(new.heading, ''), new.content);
+    VALUES (new.id, new.address, coalesce(new.heading, ''), new.own_content);
 END;
 
 CREATE TRIGGER IF NOT EXISTS sections_fts_ad AFTER DELETE ON sections BEGIN
@@ -72,7 +75,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS sections_fts_au AFTER UPDATE ON sections BEGIN
     DELETE FROM sections_fts WHERE rowid = old.id;
     INSERT INTO sections_fts(rowid, address, heading, content)
-    VALUES (new.id, new.address, coalesce(new.heading, ''), new.content);
+    VALUES (new.id, new.address, coalesce(new.heading, ''), new.own_content);
 END;
 ```
 
@@ -120,12 +123,13 @@ def search(self, query: str, limit: int = 20) -> list[dict]:
 
 ### 1. Query Sanitization
 FTS5 has strict query syntax rules. Unescaped quotes, parentheses, or operators like `AND`, `OR`, `NOT`, and `*` can cause `sqlite3.OperationalError`.
-`index.py` isolates alphanumeric terms, strips special characters, and wraps individual terms in double quotes joined by `AND`:
+`index.py` retains alphanumeric characters, dots, hyphens, and underscores, then wraps individual terms in double quotes joined by `AND`. Dotted terms become ordered token phrases in FTS5:
 ```python
 clean_terms = [
     f'"{clean_term}"'
     for term in query.strip().split()
-    if (clean_term := "".join(c for c in term if c.isalnum() or c in ("-", "_")))
+    if (clean_term := "".join(c for c in term if c.isalnum() or c in (".", "-", "_")))
+    and any(c.isalnum() for c in clean_term)
 ]
 fts_query = " AND ".join(clean_terms)
 ```
