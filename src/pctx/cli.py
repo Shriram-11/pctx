@@ -9,6 +9,7 @@ from pathlib import Path
 
 from pctx.index import Index, IndexNotFoundError
 from pctx.render import (
+    parse_show_address,
     render_ls_json,
     render_ls_text,
     render_outline_json,
@@ -53,20 +54,37 @@ def cmd_index(args: argparse.Namespace) -> None:
         )
 
 
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def _nonnegative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer")
+    return number
+
+
 def cmd_ls(args: argparse.Namespace) -> None:
     idx = _get_index()
     try:
-        docs = idx.get_documents()
+        docs = idx.get_documents(prefix=args.prefix, limit=args.limit, offset=args.offset)
         token_counts: dict[str, int] = {}
-        for d in docs:
-            sec = idx.get_section(d.path)
-            if sec:
-                token_counts[d.path] = sec.estimated_tokens
+        if not args.compact:
+            for d in docs:
+                sec = idx.get_section(d.path)
+                if sec:
+                    token_counts[d.path] = sec.estimated_tokens
 
         if args.json:
-            print(render_ls_json(docs, token_counts))
+            print(render_ls_json(docs, token_counts, compact=args.compact))
         else:
-            print(render_ls_text(docs, token_counts))
+            output = render_ls_text(docs, token_counts, compact=args.compact)
+            if output:
+                print(output)
     finally:
         idx.close()
 
@@ -96,7 +114,11 @@ def cmd_show(args: argparse.Namespace) -> None:
     idx = _get_index()
     try:
         address = args.address.replace("\\", "/")
+        depth, offset = args.depth, 0
         section = idx.get_section(address)
+        if section is None and "::offset=" in address:
+            address, depth, offset = parse_show_address(address, depth)
+            section = idx.get_section(address)
         if section is None:
             print(f"Error: Section '{address}' not found in index.", file=sys.stderr)
             sys.exit(1)
@@ -104,10 +126,11 @@ def cmd_show(args: argparse.Namespace) -> None:
         doc_path = address.split("#")[0]
         all_sections = idx.get_sections(doc_path)
 
-        if args.json:
-            print(render_show_json(section, all_sections, depth=args.depth, max_tokens=args.max_tokens))
-        else:
-            print(render_show_text(section, all_sections, depth=args.depth, max_tokens=args.max_tokens))
+        render = render_show_json if args.json else render_show_text
+        print(render(section, all_sections, depth=depth, max_tokens=args.max_tokens, offset=offset))
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
     finally:
         idx.close()
 
@@ -116,7 +139,7 @@ def cmd_search(args: argparse.Namespace) -> None:
     idx = _get_index()
     try:
         highlight = ("<b>", "</b>") if args.json else ("**", "**")
-        limit = args.limit if args.limit is not None else 20
+        limit = args.limit if args.limit is not None else 5
         offset = args.offset if args.offset is not None else 0
         results, total_hits = idx.search_paginated(
             args.query,
@@ -176,6 +199,10 @@ def main() -> None:
 
     # ls
     p_ls = subparsers.add_parser("ls", help="List indexed documents")
+    p_ls.add_argument("--prefix", help="Filter by relative document path or directory")
+    p_ls.add_argument("--limit", type=_positive_int, help="Maximum documents to return")
+    p_ls.add_argument("--offset", type=_nonnegative_int, default=0, help="Number of documents to skip (default: 0)")
+    p_ls.add_argument("--compact", action="store_true", help="Return document paths only")
     p_ls.add_argument("--json", action="store_true", help="Output JSON")
     p_ls.set_defaults(func=cmd_ls)
 
@@ -188,9 +215,9 @@ def main() -> None:
 
     # show
     p_show = subparsers.add_parser("show", help="Retrieve section content")
-    p_show.add_argument("address", help="Section address (e.g. doc.md#section)")
-    p_show.add_argument("--depth", type=int, default=None, help="Limit child expansion depth")
-    p_show.add_argument("--max-tokens", type=int, default=None, help="Maximum token budget")
+    p_show.add_argument("address", help="Document, section or continuation address")
+    p_show.add_argument("--depth", type=_nonnegative_int, help="Limit child expansion depth")
+    p_show.add_argument("--max-tokens", type=_positive_int, help="Maximum token budget")
     p_show.add_argument("--json", action="store_true", help="Output JSON")
     p_show.set_defaults(func=cmd_show)
 
@@ -201,7 +228,7 @@ def main() -> None:
     p_search.add_argument("--prefix", action="store_true", help="Enable prefix matching on query terms")
     p_search.add_argument("--fuzzy", action="store_true", help="Enable fuzzy matching fallback on typos")
     p_search.add_argument("--no-dedup", action="store_true", help="Compatibility flag (results index each section independently)")
-    p_search.add_argument("--limit", type=int, default=None, help="Maximum results to return (default: 20)")
+    p_search.add_argument("--limit", type=int, default=None, help="Maximum results to return (default: 5)")
     p_search.add_argument("--offset", type=int, default=None, help="Number of results to skip (default: 0)")
     p_search.add_argument("--json", action="store_true", help="Output JSON")
     p_search.set_defaults(func=cmd_search)

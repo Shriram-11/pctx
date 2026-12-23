@@ -61,6 +61,21 @@ Publish only if `pctx` clearly beats grep plus ranged reads at equal task succes
 - **Metrics:** tokens used, task success, and number of tool calls. The first benchmark has no data on the last two.
 - **Gate:** Re-run after Phase 0 and compare against the table in the findings section.
 
+### Local harness baseline (P0)
+
+The repository now includes a deterministic retrieval harness (`uv run python -m benchmarks.retrieval`) that exercises both large-document and many-small-document scenarios. The first default run, with five discovery hits and at most three follow-up reads, produced the following results.
+
+| Scenario | Method | Success | Estimated output tokens | Calls | Median task latency |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Few large docs | PCTX text | 4/4 | 4,676 | 13 | 616 ms |
+| Few large docs | PCTX JSON | 4/4 | 5,669 | 13 | 617 ms |
+| Few large docs | `rg` + ranged reads | 4/4 | 8,666 | 13 | 14 ms |
+| Many small docs | PCTX text | 5/5 | 12,742 | 20 | 686 ms |
+| Many small docs | PCTX JSON | 5/5 | 14,438 | 20 | 672 ms |
+| Many small docs | `rg` + ranged reads | 5/5 | 12,131 | 20 | 23 ms |
+
+PCTX text consumed 46% fewer estimated tokens for the large-document tasks and 5% more for the small-document tasks. This run used generated corpora and a fixed retrieval policy. The real-corpus, agent-level benchmark gate remains open.
+
 ## Phase 2: MCP server
 
 Ship the MCP server after the gate, with 3–4 tools at most.

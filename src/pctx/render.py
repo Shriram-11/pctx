@@ -8,6 +8,7 @@ and hierarchical truncation.
 from __future__ import annotations
 
 import json
+import re
 from typing import Optional
 
 from pctx.models import Document, Section
@@ -21,51 +22,24 @@ from pctx.parser import estimate_tokens
 def truncate_content(
     content: str, max_tokens: int
 ) -> tuple[str, bool]:
-    """Truncate content to respect max_tokens.
+    """Return an exact prefix, preferring paragraph and then line boundaries."""
+    if max_tokens < 1:
+        raise ValueError("max_tokens must be positive")
 
-    Priority:
-      1. Include complete paragraphs
-      2. If a single paragraph exceeds the budget, truncate at word/line boundary
-    Returns (truncated_content, was_truncated).
-    """
-    if estimate_tokens(content) <= max_tokens:
+    # estimate_tokens floors the byte count divided by four. Decode only
+    # complete characters so even a one-token page advances by at least one.
+    limit = max_tokens * 4 + 3
+    raw = content[:limit + 1].encode("utf-8")
+    if len(raw) <= limit:
         return content, False
-
-    paragraphs = content.split("\n\n")
-    included_paras: list[str] = []
-    current_tokens = 0
-
-    for p in paragraphs:
-        p_with_sep = (p + "\n\n") if included_paras else p
-        p_tokens = estimate_tokens(p_with_sep)
-        if current_tokens + p_tokens <= max_tokens:
-            included_paras.append(p)
-            current_tokens += p_tokens
-        else:
-            break
-
-    if included_paras:
-        return "\n\n".join(included_paras).strip(), True
-
-    # Even the first paragraph exceeds max_tokens: truncate lines
-    lines = content.splitlines()
-    included_lines: list[str] = []
-    line_tokens = 0
-    for line in lines:
-        l_tokens = estimate_tokens(line + "\n")
-        if line_tokens + l_tokens <= max_tokens:
-            included_lines.append(line)
-            line_tokens += l_tokens
-        else:
-            break
-
-    if included_lines:
-        return "\n".join(included_lines).strip(), True
-
-    # Fallback to byte slice
-    max_bytes = max(1, max_tokens * 4)
-    raw = content.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
-    return raw.strip(), True
+    prefix = raw[:limit].decode("utf-8", errors="ignore")
+    for separator in ("\n\n", "\n"):
+        # Include separators as far as they fit. Never strip source text,
+        # because the length of this prefix is also the cursor advance.
+        boundary = content.rfind(separator, 0, len(prefix) + len(separator))
+        if boundary > 0 and prefix[:boundary].strip():
+            return prefix[:boundary + len(separator)], True
+    return prefix, True
 
 
 # ---------------------------------------------------------------------------
@@ -75,8 +49,12 @@ def truncate_content(
 def render_ls_text(
     documents: list[Document],
     token_counts: Optional[dict[str, int]] = None,
+    *,
+    compact: bool = False,
 ) -> str:
     """Render documents list as clean compact text."""
+    if compact:
+        return "\n".join(doc.path for doc in documents)
     if not documents:
         return "No documents indexed."
 
@@ -93,8 +71,12 @@ def render_ls_text(
 def render_ls_json(
     documents: list[Document],
     token_counts: Optional[dict[str, int]] = None,
+    *,
+    compact: bool = False,
 ) -> str:
     """Render documents list as JSON."""
+    if compact:
+        return json.dumps([doc.path for doc in documents])
     token_counts = token_counts or {}
     items = []
     for doc in documents:
@@ -162,60 +144,81 @@ def render_outline_json(
 # SHOW rendering
 # ---------------------------------------------------------------------------
 
-def _show_content(section: Section, all_sections: list[Section], depth: Optional[int], max_tokens: Optional[int]):
-    """Select visible lines in source order and retain the first omitted branches."""
-    children = sorted((s for s in all_sections if s.level > section.level
-                       and s.start_line >= section.start_line and s.end_line <= section.end_line),
-                      key=lambda s: (s.start_line, s.level))
-    lines = section.content.splitlines(keepends=True)
-    stubs: list[Section] = []
+def parse_show_address(address: str, depth: int | None = None) -> tuple[str, int | None, int]:
+    """Resolve a show cursor to its original section, depth and character offset."""
+    base, marker, cursor = address.rpartition("::offset=")
+    if not marker:
+        return address, depth, 0
+    match = re.fullmatch(r"([1-9][0-9]*)(?::depth=([0-9]+))?", cursor)
+    if not base or not match:
+        raise ValueError("Invalid continuation address")
+    saved_depth = int(match[2]) if match[2] is not None else None
+    if depth is not None and depth != saved_depth:
+        raise ValueError("--depth conflicts with the continuation address")
+    return base, saved_depth, int(match[1])
+
+
+def _show_content(section: Section, all_sections: list[Section], depth: int | None,
+                  max_tokens: int | None, offset: int = 0):
+    """Page through the same depth-filtered text on every invocation."""
+    if depth is not None and depth < 0:
+        raise ValueError("depth must be nonnegative")
+    children = {
+        s.start_line: s for s in all_sections
+        if s.level > section.level and section.start_line <= s.start_line
+        and s.end_line <= section.end_line
+    }
+    lines = []
+    branches = []
+    position = 0
     hidden_until = -1
-    if depth is not None:
-        for child in children:
-            relative = child.level - section.level if section.level else child.level
-            if relative > depth and child.start_line > hidden_until:
-                stubs.append(child)
+    for number, line in enumerate(section.content.splitlines(keepends=True), section.start_line):
+        if number <= hidden_until:
+            continue
+        child = children.get(number)
+        if child:
+            hidden = depth is not None and child.level - section.level > depth
+            branches.append((position, child, hidden))
+            if hidden:
                 hidden_until = child.end_line
-    visible = []
-    line_numbers = []
-    for i, line in enumerate(lines):
-        number = section.start_line + i
-        if not any(stub.start_line <= number <= stub.end_line for stub in stubs):
-            visible.append(line)
-            line_numbers.append(number)
-    content = "".join(visible)
+                continue
+        lines.append(line)
+        position += len(line)
+
+    visible = "".join(lines)
+    if offset < 0 or (offset and offset >= len(visible)):
+        raise ValueError("Continuation offset outside the visible section")
+    content = visible[offset:]
     truncated = False
     continuation = None
     if max_tokens is not None:
         content, truncated = truncate_content(content, max_tokens)
-        if truncated:
-            consumed = len(content)
-            pos = 0
-            omitted_line = section.start_line
-            for line, number in zip(visible, line_numbers):
-                remaining = line[max(0, consumed - pos):]
-                if pos + len(line) > consumed and remaining.strip():
-                    omitted_line = number
-                    break
-                pos += len(line)
-            containing = [c for c in children if c.start_line <= omitted_line <= c.end_line]
-            continuation = max(containing, key=lambda c: c.level).address if containing else section.address
-            # Add first omitted branches, retaining depth stubs and avoiding nested duplicates.
-            for child in children:
-                if child.start_line < omitted_line:
-                    continue
-                if any(stub.start_line <= child.start_line <= stub.end_line for stub in stubs):
-                    continue
-                stubs.append(child)
-            stubs.sort(key=lambda child: child.start_line)
+    end = offset + len(content)
+    if truncated:
+        continuation = f"{section.address}::offset={end}"
+        if depth is not None:
+            continuation += f":depth={depth}"
+
+    stubs = []
+    omitted_until = -1
+    for start, child, hidden in branches:
+        if child.start_line <= omitted_until:
+            continue
+        if hidden or (truncated and start >= end):
+            stubs.append(child)
+            omitted_until = child.end_line
+            # A bare child is equivalent only when it starts at the cursor,
+            # covers the remaining content, and retains unlimited depth.
+            if depth is None and child.end_line == section.end_line and end == start:
+                continuation = child.address
     return content, stubs, truncated, continuation
 
 
 def render_show_text(section: Section, all_sections: list[Section], depth: Optional[int] = None,
-                     max_tokens: Optional[int] = None) -> str:
+                     max_tokens: Optional[int] = None, *, offset: int = 0) -> str:
     """Render section content in text mode with depth stubs and truncation."""
-    content, stubs, truncated, continuation = _show_content(section, all_sections, depth, max_tokens)
-    parts = [content.rstrip()]
+    content, stubs, truncated, continuation = _show_content(section, all_sections, depth, max_tokens, offset)
+    parts = [content if truncated else content.rstrip()]
     if truncated:
         parts.append("\n\n[TRUNCATED]")
         if continuation:
@@ -228,9 +231,9 @@ def render_show_text(section: Section, all_sections: list[Section], depth: Optio
 
 
 def render_show_json(section: Section, all_sections: list[Section], depth: Optional[int] = None,
-                     max_tokens: Optional[int] = None) -> str:
+                     max_tokens: Optional[int] = None, *, offset: int = 0) -> str:
     """Render section content as JSON with stubs and truncation metadata."""
-    content, stubs, truncated, continuation = _show_content(section, all_sections, depth, max_tokens)
+    content, stubs, truncated, continuation = _show_content(section, all_sections, depth, max_tokens, offset)
     return json.dumps({
         "address": section.address, "heading": section.heading, "level": section.level,
         "estimated_tokens": estimate_tokens(content), "content": content,

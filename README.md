@@ -70,7 +70,11 @@ Lists all indexed documents along with estimated tokens and L0 summaries. Automa
 ```bash
 pctx ls
 pctx ls --json
+pctx ls --prefix docs/ --limit 10 --compact
+pctx ls --prefix docs/ --limit 10 --offset 10 --compact
 ```
+
+Use `--prefix` to select a document or directory, `--limit` and `--offset` to page through results, and `--compact` to return only paths (one per line, or an array of strings with `--json`).
 
 ### `pctx outline <doc>`
 Displays the heading hierarchy for the specified document with line ranges and token estimates.
@@ -85,8 +89,15 @@ pctx outline docs/guide.md --json
 Retrieves Markdown content for a section address (e.g. `docs/guide.md#installation`) or an entire document (`docs/guide.md`).
 
 - `--depth N`: Limits nested content expansion to $N$ levels; deeper child sections are rendered as child stubs.
-- `--max-tokens N`: Enforces a token limit on the returned content, breaking cleanly at paragraph boundaries and appending continuation markers.
+- `--max-tokens N`: Enforces an estimated token limit on the returned content, preferring paragraph and line boundaries and appending continuation markers.
 - `--json`: Returns structured JSON with section metadata, content, continuation addresses, and stubs.
+
+When content is truncated, pass the complete continuation address back to `pctx show` to resume within the section. A continuation can include an offset suffix. Quote the address and reuse it as returned.
+For example, if `pctx show` returns `docs/guide.md#installation::offset=1200:depth=1`, retrieve the next page with:
+
+```bash
+pctx show 'docs/guide.md#installation::offset=1200:depth=1' --max-tokens 1000
+```
 
 ```bash
 pctx show docs/guide.md#installation
@@ -100,7 +111,23 @@ Performs BM25 ranked full-text search across indexed headings and body text. Hea
 ```bash
 pctx search "sqlite index"
 pctx search "sqlite index" --json
+pctx search "sqlite index" --limit 10 --offset 0
 ```
+
+Search returns up to five ranked matches by default. Use `--limit` to change the page size and `--offset` to request another page.
+
+---
+
+## Retrieval benchmark
+
+Compare PCTX with ripgrep and bounded source reads using two reproducible Markdown corpora. The harness measures answer retrieval success, estimated output tokens, calls, latency, and index build cost.
+
+```bash
+uv run python -m benchmarks.retrieval
+uv run python -m benchmarks.retrieval --json
+```
+
+Run from the repository root with `rg` installed. See [benchmark usage](benchmarks/README.md) for custom corpora, task manifests, and measurement details.
 
 ---
 
