@@ -20,6 +20,12 @@ List available documentation and their L0 summaries:
 pctx ls --json
 ```
 
+For large repositories, restrict discovery to a directory and retrieve compact pages of paths:
+```bash
+pctx ls --prefix docs/ --limit 20 --compact
+pctx ls --prefix docs/ --limit 20 --offset 20 --compact
+```
+
 ### Step 2: Inspect document structure
 Before fetching the full content of an unfamiliar document, inspect its outline:
 ```bash
@@ -36,8 +42,9 @@ pctx show path/to/document.md#section-slug --depth 1 --max-tokens 2000 --json
 ### Step 4: Follow continuation addresses
 If the response contains `"truncated": true`, use the `continuation_address` (or `Continue from: <address>` marker in text mode) to retrieve the next chunk:
 ```bash
-pctx show <continuation_address> --max-tokens 2000
+pctx show '<continuation_address>' --max-tokens 2000
 ```
+Use the full continuation address verbatim, including any offset suffix.
 
 ### Step 5: Search when you don't know where to look
 If you do not know which document contains the answer, perform a full-text search:

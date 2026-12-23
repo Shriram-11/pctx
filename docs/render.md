@@ -39,6 +39,7 @@ Whenever `was_truncated` is `True`, `render_show_text` appends an explicit conti
 Continue from: docs/architecture.md#design/components
 ```
 This informs the agent that more content exists and provides the exact address to request next.
+When truncation occurs inside a section, the address can include a suffix such as `::offset=1200:depth=1` so the next request resumes at the omitted content. The offset is a Unicode character index in the depth-filtered section. The optional depth is retained in the next request. Use the returned address verbatim against the same indexed content.
 
 ---
 
@@ -82,6 +83,8 @@ docs/architecture.md (~650 tokens)  PCTX Architecture
   }
 ]
 ```
+
+With `--compact`, text output contains one path per line and JSON output contains an array of path strings.
 
 ### 2. `outline` (Heading Hierarchy)
 

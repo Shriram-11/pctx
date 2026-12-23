@@ -184,8 +184,10 @@ def test_show_preserves_full_subtree_and_budget_continuation():
     limited = json.loads(render_show_json(parent, sections, max_tokens=5))
     assert "Answer here." in limited["content"]
     assert limited["truncated"]
-    assert limited["continuation_address"] == "doc.md#parent/child"
+    assert limited["continuation_address"] == f"doc.md#parent::offset={len(limited['content'])}"
     assert limited["stubs"][0]["address"] == "doc.md#parent/child"
+    resumed = json.loads(render_show_json(parent, sections, offset=len(limited["content"])))
+    assert limited["content"] + resumed["content"] == content
 
 
 def test_show_depth_keeps_later_visible_siblings():

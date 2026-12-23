@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- Compact document discovery with `ls --prefix`, `--limit`, `--offset`, and `--compact`.
+- A local retrieval benchmark harness comparing PCTX with ripgrep and ranged reads.
+
+### Changed
+
+- Search returns five matches by default in the CLI.
+
+### Fixed
+
+- Truncated section content can be resumed using its continuation address without restarting the same section.
+
 ## [0.1.0] - 2026-11-19
 
 ### Added

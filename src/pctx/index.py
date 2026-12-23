@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 
 import math
+import posixpath
 import re
 import sqlite3
 from collections import Counter
@@ -379,12 +380,25 @@ class Index:
                     deleted += 1
         return deleted
 
-    def get_documents(self) -> list[Document]:
-        """Return all indexed documents sorted by path."""
+    def get_documents(
+        self,
+        *,
+        prefix: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[Document]:
+        """Return indexed documents sorted by path, optionally scoped and paginated."""
         conn = self._get_conn()
-        rows = conn.execute(
-            "SELECT id, path, root, content_hash, summary FROM documents ORDER BY path"
-        ).fetchall()
+        query = "SELECT id, path, root, content_hash, summary FROM documents"
+        params: list[str | int] = []
+        if prefix is not None:
+            scope = posixpath.normpath(prefix.replace("\\", "/"))
+            if scope != ".":
+                query += " WHERE path = ? OR instr(path, ?) = 1"
+                params.extend([scope, scope + "/"])
+        query += " ORDER BY path LIMIT ? OFFSET ?"
+        params.extend([limit if limit is not None else -1, offset])
+        rows = conn.execute(query, params).fetchall()
         return [
             Document(
                 id=r["id"],

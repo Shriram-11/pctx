@@ -37,11 +37,15 @@ Builds or updates the SQLite index for the specified directory.
   - Uses SHA-256 hashes to skip unchanged files.
   - Emits stats (`added`, `updated`, `unchanged`, `deleted`) to `stderr` (or `stdout` if `--json`).
 
-### 2. `pctx ls [--json]`
+### 2. `pctx ls [--prefix PATH] [--limit N] [--offset N] [--compact] [--json]`
 Lists all indexed documents along with estimated tokens and L0 summaries.
 
 - **Arguments**:
   - `--json`: (Optional) Emits JSON array of document objects.
+  - `--prefix PATH`: Selects a repository-relative document or directory.
+  - `--limit N`: Limits results to a positive number of documents.
+  - `--offset N`: Skips the first N matching documents, ordered by path.
+  - `--compact`: Displays paths only. With `--json`, returns an array of path strings.
 - **Behavior**:
   - Automatically discovers the index by walking up from the current directory.
   - If no index is found, prints an actionable error to `stderr` and exits with code `1`.
@@ -60,15 +64,18 @@ Retrieves Markdown content for a section address or whole document.
 - **Arguments**:
   - `address`: Stable section address (e.g. `docs/guide.md#installation`) or document path (e.g. `docs/guide.md`).
   - `--depth N`: (Optional) Limits child subsection expansion; deeper subsections are rendered as concise child stubs.
-  - `--max-tokens N`: (Optional) Caps output tokens, cleanly truncating at paragraph boundaries and appending continuation markers.
+  - `--max-tokens N`: (Optional) Caps estimated content tokens, preferring paragraph and line boundaries and appending continuation markers.
   - `--json`: (Optional) Emits structured JSON with section metadata, content, continuation addresses, and stubs.
+  - Pass the entire returned continuation address as `address` to resume truncated content. Offset cursors preserve the original depth, and an explicit `--depth` must agree with that cursor.
 
-### 5. `pctx search "<query>" [--json]`
+### 5. `pctx search "<query>" [--limit N] [--offset N] [--json]`
 Executes a BM25 ranked full-text search across indexed headings and body text.
 
 - **Arguments**:
   - `query`: Search terms (e.g. `"sqlite index"` or `"authentication"`).
-  - `--json`: (Optional) Emits JSON array of search match objects with snippets and scores.
+  - `--limit N`: Returns up to N ranked results (default 5).
+  - `--offset N`: Skips the first N ranked results.
+  - `--json`: (Optional) Emits a JSON array of search match objects with snippets and scores. When `--limit` or `--offset` is supplied, emits an object containing `results`, `total_hits`, and `offset`.
 
 ---
 
