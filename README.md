@@ -33,8 +33,8 @@ uv pip install -e .
 ## Quick Start
 
 ```bash
-# 1. Index documentation directory
-pctx index ./docs
+# 1. Build the initial index from the repository root
+pctx index .
 
 # 2. List all indexed documents with token estimates and summaries
 pctx ls
@@ -51,6 +51,8 @@ pctx show docs/architecture.md#design --max-tokens 500
 # 6. Search documentation for keywords
 pctx search "authentication"
 ```
+
+`ls`, `outline`, `show`, `search`, and `similar` refresh the nearest index before returning results. Run them from the indexed root or any subdirectory. Document paths are relative to the indexed root.
 
 ---
 

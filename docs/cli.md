@@ -17,6 +17,10 @@ This guarantees that an AI agent or shell pipeline running `pctx ls --json | jq 
 - **`1`**: Runtime error (e.g. `.pctx/index.sqlite` not found, section not found in index, target directory does not exist).
 - **`2`**: Command-line syntax error (invalid flags, missing arguments handled by `argparse`).
 
+### Index Freshness
+
+After the initial `pctx index <root>`, each retrieval command finds the nearest index in its ancestor directories and refreshes that indexed root. The refresh detects added, edited, renamed, and deleted Markdown files. If it fails, the command reports the error on `stderr` and exits with code `1`.
+
 ---
 
 ## Subcommand Reference

@@ -1,5 +1,6 @@
 """Tests for pctx.index — SQLite and FTS5 indexing."""
 
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -224,4 +225,26 @@ def test_failed_indexing_transaction(temp_docs_dir, monkeypatch):
     with Index.for_root(temp_docs_dir) as index:
         sections_after = len(index.get_sections("basic.md"))
         assert sections_after == sections_before
+
+
+def test_refresh_preserves_documents_when_a_directory_cannot_be_scanned(tmp_path, monkeypatch):
+    child = tmp_path / "child"
+    child.mkdir()
+    (child / "guide.md").write_text("# Guide\n", encoding="utf-8")
+    with Index.for_root(tmp_path) as index:
+        index.index_directory(tmp_path)
+
+    original_scandir = os.scandir
+
+    def scandir(path):
+        if path == child:
+            raise PermissionError("child directory is unreadable")
+        return original_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    with pytest.raises(PermissionError, match="child directory is unreadable"):
+        Index.find(tmp_path, refresh=True)
+
+    with Index.find(tmp_path) as index:
+        assert index.get_section("child/guide.md#guide") is not None
 

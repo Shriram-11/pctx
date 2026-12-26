@@ -7,13 +7,15 @@ section hierarchies, and full-text search index (FTS5).
 from __future__ import annotations
 
 import hashlib
-
 import math
+import os
 import posixpath
 import re
 import sqlite3
 from collections import Counter
+from collections.abc import Iterator
 from datetime import datetime, timezone
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Optional
 
@@ -86,6 +88,33 @@ FTS_TRIGGERS = (
 def _sha256(text: str) -> str:
     """Hash text with the parser version to invalidate stale indexes."""
     return hashlib.sha256(f"v{PARSER_VERSION}\n{text}".encode("utf-8")).hexdigest()
+
+
+def _iter_markdown_files(root: Path) -> Iterator[Path]:
+    """Walk visible directories and report failures before pruning index rows."""
+    directories = [root]
+    while directories:
+        directory = directories.pop()
+        try:
+            # Windows junctions can be reported as ordinary directories.
+            if directory != root and directory.resolve() != directory:
+                continue
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.name.startswith("."):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        directories.append(Path(entry.path))
+                    elif fnmatch(entry.name, "*.md") and entry.is_file():
+                        path = Path(entry.path)
+                        if entry.is_symlink():
+                            path = path.resolve()
+                            if not fnmatch(path.name, "*.md"):
+                                continue
+                        yield path
+        except (FileNotFoundError, NotADirectoryError):
+            if directory == root:
+                raise
 
 
 def _extract_summary(sections: list[Section], raw_content: str, doc_path: str) -> str:
@@ -232,14 +261,21 @@ class Index:
         return cls(pctx_dir / "index.sqlite")
 
     @classmethod
-    def find(cls, start_dir: str | Path | None = None) -> "Index":
-        """Find .pctx/index.sqlite by walking up from start_dir (default: cwd)."""
+    def find(cls, start_dir: str | Path | None = None, *, refresh: bool = False) -> "Index":
+        """Find an ancestor's index and optionally refresh its root before returning."""
         start = Path(start_dir).resolve() if start_dir else Path.cwd().resolve()
         current = start
         while True:
             candidate = current / ".pctx" / "index.sqlite"
             if candidate.is_file():
-                return cls(candidate)
+                index = cls(candidate)
+                if refresh:
+                    try:
+                        index.index_directory(current)
+                    except BaseException:
+                        index.close()
+                        raise
+                return index
             parent = current.parent
             if parent == current:
                 break
@@ -256,22 +292,58 @@ class Index:
         Returns a dict of counts: added, updated, unchanged, deleted.
         """
         root_path = Path(root).resolve()
+        conn = self._get_conn()
+        try:
+            return self._index_directory(conn, root_path)
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) != sqlite3.SQLITE_BUSY:
+                raise
+            # An overlapping writer can invalidate a deferred transaction's
+            # snapshot. Rescan under the write lock before applying changes.
+            return self._index_directory(conn, root_path, immediate=True)
+
+    def _index_directory(
+        self, conn: sqlite3.Connection, root_path: Path, *, immediate: bool = False
+    ) -> dict[str, int]:
         stats = {"added": 0, "updated": 0, "unchanged": 0, "deleted": 0}
         found_paths: set[str] = set()
 
-        for md_file in sorted(root_path.rglob("*.md")):
-            # Skip hidden files and directories
-            rel_parts = md_file.relative_to(root_path).parts
-            if any(p.startswith(".") for p in rel_parts):
-                continue
+        with conn:
+            conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            # Establish the SQLite snapshot before reading the filesystem.
+            documents = self._indexed_documents(conn, root_path)
+            if not documents and self.db_path == (root_path / ".pctx" / "index.sqlite").resolve():
+                if self._relocate_root(conn, root_path):
+                    documents = self._indexed_documents(conn, root_path)
+            for file_path in sorted(_iter_markdown_files(root_path)):
+                try:
+                    relative = file_path.relative_to(root_path)
+                except ValueError:
+                    # Symlinks can point to files outside the indexed root.
+                    continue
+                rel_path = relative.as_posix()
+                if rel_path in found_paths or any(part.startswith(".") for part in relative.parts):
+                    continue
+                try:
+                    result = self._index_file(conn, file_path, root_path, rel_path, documents.get(rel_path))
+                except (FileNotFoundError, NotADirectoryError):
+                    # The path may have vanished since enumeration.
+                    continue
+                found_paths.add(rel_path)
+                stats[result] += 1
 
-            rel_path = md_file.relative_to(root_path).as_posix()
-            found_paths.add(rel_path)
-            res = self.index_file(md_file, root_path)
-            stats[res] += 1
-
-        stats["deleted"] = self.remove_deleted(root_path, found_paths)
+            stats["deleted"] = self._remove_deleted(conn, documents, found_paths)
         return stats
+
+    @staticmethod
+    def _relocate_root(conn: sqlite3.Connection, root: Path) -> bool:
+        # A repository can move with its index. The document paths are relative,
+        # so rebase the stored root without rebuilding unchanged sections.
+        roots = conn.execute("SELECT DISTINCT root FROM documents LIMIT 2").fetchall()
+        if len(roots) == 1:
+            conn.execute("UPDATE documents SET root = ?", (str(root),))
+            return True
+        return False
 
     def index_file(self, path: str | Path, root: str | Path) -> str:
         """Index a single Markdown file within root.
@@ -282,102 +354,116 @@ class Index:
         file_path = Path(path).resolve()
         root_path = Path(root).resolve()
         rel_path = file_path.relative_to(root_path).as_posix()
+        conn = self._get_conn()
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT id, content_hash FROM documents WHERE path = ? AND root = ?",
+                (rel_path, str(root_path)),
+            ).fetchone()
+            return self._index_file(conn, file_path, root_path, rel_path, existing)
 
+    def _index_file(
+        self, conn: sqlite3.Connection, file_path: Path, root_path: Path, rel_path: str,
+        existing: sqlite3.Row | None,
+    ) -> str:
         content = file_path.read_text(encoding="utf-8")
         content_hash = _sha256(content)
-
-        conn = self._get_conn()
-        existing = conn.execute(
-            "SELECT id, content_hash FROM documents WHERE path = ? AND root = ?",
-            (rel_path, str(root_path)),
-        ).fetchone()
 
         if existing and existing["content_hash"] == content_hash:
             return "unchanged"
 
-        # Parse before opening the transaction so parser errors don't touch DB
         sections = parse_text(content, rel_path)
         summary = _extract_summary(sections, content, rel_path)
         now = datetime.now(timezone.utc).isoformat()
 
-        with conn:
-            if existing:
-                # Delete old document record — CASCADE deletes sections & FTS trigger cleans FTS
-                conn.execute("DELETE FROM documents WHERE id = ?", (existing["id"],))
+        if existing:
+            # Delete old document record — CASCADE deletes sections & FTS trigger cleans FTS
+            conn.execute("DELETE FROM documents WHERE id = ?", (existing["id"],))
 
-            cur = conn.execute(
-                """INSERT INTO documents (path, root, content_hash, summary, indexed_at)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (rel_path, str(root_path), content_hash, summary, now),
+        cur = conn.execute(
+            """INSERT INTO documents (path, root, content_hash, summary, indexed_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (rel_path, str(root_path), content_hash, summary, now),
+        )
+        doc_id = cur.lastrowid
+
+        address_to_id: dict[str, int] = {}
+        first_children: dict[str, Section] = {}
+        ancestors: list[Section] = []
+        for item in sections:
+            while ancestors and ancestors[-1].level >= item.level:
+                ancestors.pop()
+            if ancestors:
+                first_children.setdefault(ancestors[-1].address, item)
+            ancestors.append(item)
+        for sec in sections:
+            first_child = first_children.get(sec.address)
+            own_content = ("".join(sec.content.splitlines(keepends=True)[:max(0, first_child.start_line - sec.start_line)])
+                           if first_child else sec.content)
+            parent_id: Optional[int] = None
+            if sec.level > 0:
+                if "#" in sec.address:
+                    doc_part, frag = sec.address.split("#", 1)
+                    if "/" in frag:
+                        parent_frag = frag.rsplit("/", 1)[0]
+                        parent_addr = f"{doc_part}#{parent_frag}"
+                    else:
+                        parent_addr = doc_part
+                    parent_id = address_to_id.get(parent_addr)
+
+            cur_sec = conn.execute(
+                """INSERT INTO sections
+                   (doc_id, parent_id, address, heading, slug, level,
+                    start_line, end_line, estimated_tokens, content, own_content)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    doc_id,
+                    parent_id,
+                    sec.address,
+                    sec.heading,
+                    sec.slug,
+                    sec.level,
+                    sec.start_line,
+                    sec.end_line,
+                    sec.estimated_tokens,
+                    sec.content,
+                    own_content,
+                ),
             )
-            doc_id = cur.lastrowid
-
-            address_to_id: dict[str, int] = {}
-            first_children: dict[str, Section] = {}
-            ancestors: list[Section] = []
-            for item in sections:
-                while ancestors and ancestors[-1].level >= item.level:
-                    ancestors.pop()
-                if ancestors:
-                    first_children.setdefault(ancestors[-1].address, item)
-                ancestors.append(item)
-            for sec in sections:
-                first_child = first_children.get(sec.address)
-                own_content = ("".join(sec.content.splitlines(keepends=True)[:max(0, first_child.start_line - sec.start_line)])
-                               if first_child else sec.content)
-                parent_id: Optional[int] = None
-                if sec.level > 0:
-                    if "#" in sec.address:
-                        doc_part, frag = sec.address.split("#", 1)
-                        if "/" in frag:
-                            parent_frag = frag.rsplit("/", 1)[0]
-                            parent_addr = f"{doc_part}#{parent_frag}"
-                        else:
-                            parent_addr = doc_part
-                        parent_id = address_to_id.get(parent_addr)
-
-                cur_sec = conn.execute(
-                    """INSERT INTO sections
-                       (doc_id, parent_id, address, heading, slug, level,
-                        start_line, end_line, estimated_tokens, content, own_content)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        doc_id,
-                        parent_id,
-                        sec.address,
-                        sec.heading,
-                        sec.slug,
-                        sec.level,
-                        sec.start_line,
-                        sec.end_line,
-                        sec.estimated_tokens,
-                        sec.content,
-                        own_content,
-                    ),
-                )
-                sec_id = cur_sec.lastrowid
-                address_to_id[sec.address] = sec_id
-                sec.id = sec_id
-                sec.doc_id = doc_id
-                sec.parent_id = parent_id
+            sec_id = cur_sec.lastrowid
+            address_to_id[sec.address] = sec_id
+            sec.id = sec_id
+            sec.doc_id = doc_id
+            sec.parent_id = parent_id
 
         return "updated" if existing else "added"
 
     def remove_deleted(self, root: str | Path, found_paths: set[str]) -> int:
         """Remove document records for files that no longer exist on disk."""
         conn = self._get_conn()
-        root_str = str(Path(root).resolve())
-        existing = conn.execute(
-            "SELECT id, path FROM documents WHERE root = ?",
-            (root_str,),
-        ).fetchall()
-
-        deleted = 0
         with conn:
-            for row in existing:
-                if row["path"] not in found_paths:
-                    conn.execute("DELETE FROM documents WHERE id = ?", (row["id"],))
-                    deleted += 1
+            conn.execute("BEGIN IMMEDIATE")
+            documents = self._indexed_documents(conn, Path(root).resolve())
+            return self._remove_deleted(conn, documents, found_paths)
+
+    @staticmethod
+    def _indexed_documents(conn: sqlite3.Connection, root: Path) -> dict[str, sqlite3.Row]:
+        rows = conn.execute(
+            "SELECT id, path, content_hash FROM documents WHERE root = ?",
+            (str(root),),
+        )
+        return {row["path"]: row for row in rows}
+
+    @staticmethod
+    def _remove_deleted(
+        conn: sqlite3.Connection, documents: dict[str, sqlite3.Row], found_paths: set[str]
+    ) -> int:
+        deleted = 0
+        for path, row in documents.items():
+            if path not in found_paths:
+                conn.execute("DELETE FROM documents WHERE id = ?", (row["id"],))
+                deleted += 1
         return deleted
 
     def get_documents(

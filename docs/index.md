@@ -92,24 +92,22 @@ The `index_directory` method maintains the index incrementally:
 
 ```mermaid
 flowchart TD
-    START["Scan Directory for *.md"] --> FILTER["Skip Hidden Directories\n(e.g. .git, .pctx)"]
+    TX["Begin SQLite Transaction"] --> START["Scan Directory for *.md"]
+    START --> FILTER["Skip Hidden Directories\n(e.g. .git, .pctx)"]
     FILTER --> HASH["Compute SHA-256 Checksum"]
     HASH --> CMP{"Hash matches\nexisting record?"}
     CMP -- "Yes" --> SKIP["Mark Unchanged\n(Zero DB Writes)"]
     CMP -- "No / New" --> PARSE["Parse Markdown to Sections"]
-    PARSE --> TX["Begin Atomic Transaction"]
-    TX --> DEL["Delete Old Document (Cascades)"]
+    PARSE --> DEL["Delete Old Document (Cascades)"]
     DEL --> INS_DOC["Insert Document Record"]
     INS_DOC --> INS_SEC["Insert Sections (Triggers FTS)"]
-    INS_SEC --> COMMIT["Commit Transaction"]
-    SKIP --> PURGE["Remove Deleted Files from DB"]
-    COMMIT --> PURGE
-    PURGE --> DONE["Return Stats Summary"]
+    INS_SEC --> PURGE["Remove Deleted Files from DB"]
+    SKIP --> PURGE
+    PURGE --> COMMIT["Commit Transaction"]
+    COMMIT --> DONE["Return Stats Summary"]
 ```
 
-### Safety Guarantees:
-- **Parse-First**: The file is completely parsed *before* opening the SQL transaction. If a file contains syntax errors or crashes the parser, the transaction never starts, leaving the previous database state intact.
-- **Atomic Upsert**: Modifying a file replaces the document and all its sections within a single transaction.
+The scan commits document, section, and FTS changes together. Unchanged scans use a read transaction so they can overlap. If a concurrent writer prevents an upgrade to a write transaction, the refresh retries the scan with the write lock held.
 
 ---
 
@@ -170,3 +168,5 @@ while True:
 raise IndexNotFoundError(...)
 ```
 If no index is found anywhere in the ancestor chain, an actionable error message is raised.
+
+The CLI passes `refresh=True` so discovery also refreshes the indexed root. Library callers can opt in with the same argument.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -24,11 +25,14 @@ from pctx.render import (
 
 
 def _get_index() -> Index:
-    """Find index or exit with friendly error message."""
+    """Find and refresh the index before a retrieval command."""
     try:
-        return Index.find()
+        return Index.find(refresh=True)
     except IndexNotFoundError as e:
         print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    except (OSError, UnicodeError, sqlite3.Error) as e:
+        print(f"Error: Could not refresh pctx index: {e}", file=sys.stderr)
         sys.exit(1)
 
 
